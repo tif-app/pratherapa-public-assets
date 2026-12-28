@@ -1,0 +1,50 @@
+name: Publish assets
+on:
+  push:
+    branches: [main]
+    paths: ['public/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: assets-production
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Check and package public files
+        run: |
+          cd public
+          test -s index.html && test -s _headers || exit 1
+          if find . -mindepth 1 \( -name '.*' -o -type l -o -name '_redirects' \) -print -quit | grep -q .; then
+            echo "Remove hidden files, symbolic links or redirects before publishing."
+            exit 1
+          fi
+          zip -qr "$RUNNER_TEMP/assets.zip" .
+      - name: Deploy and verify publication
+        env:
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+        run: |
+          set -euo pipefail
+          api=https://api.netlify.com/api/v1
+          site=36ebedf0-b165-4657-ba06-e477a598de4e
+          request() { curl -fsS --max-time 100 -H "Authorization: Bearer $NETLIFY_AUTH_TOKEN" "$@"; }
+          id=$(request -H 'Content-Type: application/zip' --data-binary "@$RUNNER_TEMP/assets.zip" "$api/sites/$site/deploys" | jq -er .id)
+          for i in {1..45}; do
+            state=$(request "$api/deploys/$id" | jq -er .state)
+            echo "$id $state"
+            if [[ $state == ready ]]; then
+              live=$(request "$api/sites/$site" | jq -er .published_deploy.id)
+              if [[ $live == "$id" ]]; then exit 0; fi
+            fi
+            if [[ $state == error ]]; then exit 1; fi
+            sleep 3
+          done
+          exit 1
